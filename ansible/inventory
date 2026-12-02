@@ -1,0 +1,22 @@
+[primary]
+master ansible_host=192.168.187.129 ansible_user=kali ansible_become_password='kali'
+
+[replica]
+slave ansible_host=192.168.187.130 ansible_user=sergei ansible_connection=local ansible_become_password='3555'
+
+[bot]
+tgbot ansible_host=192.168.187.131 ansible_user=sergei ansible_become_password='198026'
+
+[database:children]
+primary
+replica
+
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+pg_version=17
+pg_cluster=tg_bot
+pg_port=5433
+pg_database=db_tgbot
+bot_repo=https://github.com/sergei5551/Docker_and_Ansible.git
+bot_branch=docker
+bot_checkout=/opt/tg-bot

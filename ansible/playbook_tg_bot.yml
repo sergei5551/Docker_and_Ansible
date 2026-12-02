@@ -1,0 +1,379 @@
+---
+- name: Read runtime credentials on the Ansible controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_prompt:
+    - name: input_db_password
+      prompt: PostgreSQL password (bot login)
+      private: true
+    - name: input_repl_password
+      prompt: Replication user password
+      private: true
+    - name: input_token
+      prompt: Telegram bot token
+      private: true
+    - name: input_rm_password
+      prompt: Kali SSH password for other bot commands (optional)
+      private: true
+      default: ''
+  tasks:
+    - name: Validate credentials
+      ansible.builtin.assert:
+        that:
+          - input_db_password | length > 0
+          - input_repl_password | length > 0
+          - input_token | length > 0
+          - '"\n" not in input_db_password and "\r" not in input_db_password'
+          - '"\n" not in input_repl_password and "\r" not in input_repl_password'
+          - '"\n" not in input_token and "\r" not in input_token'
+          - '"\n" not in input_rm_password and "\r" not in input_rm_password'
+      no_log: true
+    - name: Store credentials only for this run
+      ansible.builtin.set_fact:
+        lab_db_password: '{{ input_db_password }}'
+        lab_repl_password: '{{ input_repl_password }}'
+        lab_token: '{{ input_token }}'
+        lab_rm_password: '{{ input_rm_password }}'
+        cacheable: false
+      no_log: true
+
+- name: Install PostgreSQL and configure a dedicated cluster
+  hosts: database
+  become: true
+  vars:
+    conf_dir: '/etc/postgresql/{{ pg_version }}/{{ pg_cluster }}'
+    service_name: 'postgresql@{{ pg_version }}-{{ pg_cluster }}.service'
+  tasks:
+    - name: Check that the OS belongs to the Debian family
+      ansible.builtin.assert:
+        that: ansible_os_family == 'Debian'
+    - name: Install PostgreSQL 17 and helpers
+      ansible.builtin.apt:
+        name:
+          - 'postgresql-{{ pg_version }}'
+          - 'postgresql-client-{{ pg_version }}'
+          - acl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+    - name: Check if the dedicated cluster exists
+      ansible.builtin.stat:
+        path: '{{ conf_dir }}/postgresql.conf'
+      register: existing_cluster
+    - name: Check if the requested port is free for a new cluster
+      ansible.builtin.command: 'ss -H -ltn sport = :{{ pg_port }}'
+      register: occupied_port
+      changed_when: false
+      when: not existing_cluster.stat.exists
+    - name: Prevent collisions with existing databases
+      ansible.builtin.assert:
+        that: occupied_port.stdout | trim == ''
+        fail_msg: Port is already used; choose another pg_port in inventory.
+      when: not existing_cluster.stat.exists
+    - name: Create a separate PostgreSQL cluster without touching main
+      ansible.builtin.command:
+        argv:
+          - pg_createcluster
+          - '--port={{ pg_port }}'
+          - --start-conf=auto
+          - '{{ pg_version }}'
+          - '{{ pg_cluster }}'
+        creates: '{{ conf_dir }}/postgresql.conf'
+    - name: Ensure configuration and log directories exist
+      ansible.builtin.file:
+        path: '{{ item.path }}'
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '{{ item.mode }}'
+      loop:
+        - {path: '{{ conf_dir }}/conf.d', mode: '0755'}
+        - {path: '/var/log/postgresql/{{ pg_cluster }}', mode: '0750'}
+    - name: Ensure the dedicated configuration directory is included
+      ansible.builtin.lineinfile:
+        path: '{{ conf_dir }}/postgresql.conf'
+        regexp: '^\s*#?\s*include_dir\s*='
+        line: "include_dir = 'conf.d'"
+      register: include_config
+    - name: Install PostgreSQL settings
+      ansible.builtin.template:
+        src: config-postgresql
+        dest: '{{ conf_dir }}/conf.d/99-tg-bot.conf'
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      register: pg_config
+    - name: Configure authentication on this dedicated cluster
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: '{{ conf_dir }}/pg_hba.conf'
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      register: pg_hba
+    - name: Start or restart primary with its new settings
+      ansible.builtin.systemd_service:
+        name: '{{ service_name }}'
+        daemon_reload: true
+        state: "{{ 'restarted' if (include_config.changed or pg_config.changed or pg_hba.changed) else 'started' }}"
+      when: inventory_hostname in groups['primary']
+    - name: Apply changed settings to an already initialized standby later
+      ansible.builtin.set_fact:
+        standby_config_changed: '{{ include_config.changed or pg_config.changed or pg_hba.changed }}'
+      when: inventory_hostname in groups['replica']
+
+- name: Initialize primary database and replication account
+  hosts: primary
+  become: true
+  vars:
+    db_password: '{{ hostvars["localhost"].lab_db_password }}'
+    repl_password: '{{ hostvars["localhost"].lab_repl_password }}'
+  tasks:
+    - name: Wait for primary
+      become_user: postgres
+      ansible.builtin.command: 'pg_isready -p {{ pg_port }}'
+      register: primary_ready
+      changed_when: false
+      until: primary_ready.rc == 0
+      retries: 30
+      delay: 2
+    - name: Refuse to configure a primary that is actually a standby
+      become_user: postgres
+      ansible.builtin.command: 'psql -X -p {{ pg_port }} -d postgres -Atqc "SELECT pg_is_in_recovery()"'
+      register: primary_mode
+      changed_when: false
+      failed_when: primary_mode.stdout | trim != 'f'
+    - name: Set database password and create or update replication role
+      become_user: postgres
+      ansible.builtin.shell: |
+        psql -X -p {{ pg_port }} -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+        \getenv db_password LAB_DB_PASSWORD
+        \getenv repl_password LAB_REPL_PASSWORD
+        ALTER ROLE postgres WITH PASSWORD :'db_password';
+        SELECT 'CREATE ROLE repl_user WITH LOGIN REPLICATION'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'repl_user') \gexec
+        ALTER ROLE repl_user WITH LOGIN REPLICATION PASSWORD :'repl_password';
+        SQL
+      environment:
+        LAB_DB_PASSWORD: '{{ db_password }}'
+        LAB_REPL_PASSWORD: '{{ repl_password }}'
+      no_log: true
+    - name: Create application database if absent
+      become_user: postgres
+      ansible.builtin.shell: |
+        psql -X -p {{ pg_port }} -d postgres -v ON_ERROR_STOP=1 -v db_name={{ pg_database | quote }} <<'SQL'
+        SELECT format('CREATE DATABASE %I', :'db_name') WHERE NOT EXISTS
+          (SELECT 1 FROM pg_database WHERE datname = :'db_name') \gexec
+        SQL
+      register: create_db
+      changed_when: "'CREATE DATABASE' in create_db.stdout"
+    - name: Copy initial SQL
+      ansible.builtin.copy:
+        src: init.sql
+        dest: /var/lib/postgresql/tg_bot_init.sql
+        owner: postgres
+        group: postgres
+        mode: '0600'
+    - name: Initialize tables without deleting existing rows
+      become_user: postgres
+      ansible.builtin.command: 'psql -X -p {{ pg_port }} -d {{ pg_database }} -v ON_ERROR_STOP=1 -f /var/lib/postgresql/tg_bot_init.sql'
+      changed_when: false
+
+- name: Seed and start the replica
+  hosts: replica
+  become: true
+  vars:
+    standby_dir: '/var/lib/postgresql/{{ pg_version }}/{{ pg_cluster }}_standby'
+    service_name: 'postgresql@{{ pg_version }}-{{ pg_cluster }}.service'
+    primary_ip: '{{ hostvars[groups["primary"][0]].ansible_host }}'
+  tasks:
+    - name: Install dedicated password file for streaming replication
+      ansible.builtin.template:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass-tg-bot
+        owner: postgres
+        group: postgres
+        mode: '0600'
+      no_log: true
+      register: repl_auth
+    - name: Inspect standby data directory
+      ansible.builtin.stat:
+        path: '{{ standby_dir }}'
+      register: standby_directory
+    - name: Inspect standby signal
+      ansible.builtin.stat:
+        path: '{{ standby_dir }}/standby.signal'
+      register: standby_signal
+    - name: Inspect PostgreSQL version file
+      ansible.builtin.stat:
+        path: '{{ standby_dir }}/PG_VERSION'
+      register: standby_version
+    - name: Refuse to overwrite any pre-existing unexpected data
+      ansible.builtin.assert:
+        that:
+          - not standby_directory.stat.exists or (standby_signal.stat.exists and standby_version.stat.exists)
+        fail_msg: Standby directory exists but is not a valid initialized replica; inspect it manually.
+    - name: Seed new replica without deleting any existing cluster
+      when: not standby_directory.stat.exists
+      block:
+        - name: Stop dedicated standby service before initial backup
+          ansible.builtin.systemd_service:
+            name: '{{ service_name }}'
+            daemon_reload: true
+            state: stopped
+        - name: Create a temporary backup directory
+          become_user: postgres
+          ansible.builtin.tempfile:
+            state: directory
+            path: '/var/lib/postgresql/{{ pg_version }}'
+            prefix: tg-bot-seed-
+          register: seed_dir
+        - name: Copy the primary with streaming WAL and write standby configuration
+          become_user: postgres
+          ansible.builtin.command:
+            argv:
+              - '/usr/lib/postgresql/{{ pg_version }}/bin/pg_basebackup'
+              - -R
+              - -P
+              - -X
+              - stream
+              - -w
+              - -D
+              - '{{ seed_dir.path }}'
+              - -d
+              - 'host={{ primary_ip }} port={{ pg_port }} user=repl_user passfile=/var/lib/postgresql/.pgpass-tg-bot application_name=tg_bot_replica'
+        - name: Move the successful backup into its final directory
+          become_user: postgres
+          ansible.builtin.command:
+            argv: [mv, -T, '{{ seed_dir.path }}', '{{ standby_dir }}']
+      always:
+        - name: Remove only the temporary directory created by this run
+          ansible.builtin.file:
+            path: '{{ seed_dir.path }}'
+            state: absent
+          when: seed_dir is defined and seed_dir.path is defined
+    - name: Start replica and restart on authentication or configuration changes
+      ansible.builtin.systemd_service:
+        name: '{{ service_name }}'
+        daemon_reload: true
+        state: "{{ 'restarted' if (standby_directory.stat.exists and (standby_config_changed or repl_auth.changed)) else 'started' }}"
+    - name: Wait for actual streaming replication
+      become_user: postgres
+      ansible.builtin.command: >-
+        psql -X -p {{ pg_port }} -d {{ pg_database }} -Atqc
+        "SELECT pg_is_in_recovery() AND EXISTS
+        (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')"
+      register: streaming
+      changed_when: false
+      until: streaming.rc == 0 and streaming.stdout | trim == 't'
+      retries: 40
+      delay: 3
+
+- name: Deploy Telegram bot directly into Ubuntu
+  hosts: bot
+  become: true
+  tasks:
+    - name: Install runtime packages
+      ansible.builtin.apt:
+        name: [git, python3, python3-venv, python3-dev, build-essential, libpq-dev, ca-certificates, acl]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+    - name: Create dedicated service user
+      ansible.builtin.user:
+        name: tgbot
+        system: true
+        create_home: true
+        shell: /usr/sbin/nologin
+    - name: Create bot checkout directory
+      ansible.builtin.file:
+        path: '{{ bot_checkout }}'
+        state: directory
+        owner: tgbot
+        group: tgbot
+        mode: '0750'
+    - name: Fetch source code from GitHub (docker branch)
+      become_user: tgbot
+      ansible.builtin.git:
+        repo: '{{ bot_repo }}'
+        dest: '{{ bot_checkout }}'
+        version: '{{ bot_branch }}'
+        force: true
+    - name: Create virtual environment and install requirements
+      become_user: tgbot
+      ansible.builtin.pip:
+        requirements: '{{ bot_checkout }}/docker/bot/requirements.txt'
+        virtualenv: '{{ bot_checkout }}/.venv'
+        virtualenv_command: python3 -m venv
+    - name: Configure bot environment (root-only systemd file)
+      ansible.builtin.template:
+        src: bot.env.j2
+        dest: /etc/tg-bot.env
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+    - name: Validate Python syntax
+      become_user: tgbot
+      ansible.builtin.command: '{{ bot_checkout }}/.venv/bin/python -m py_compile {{ bot_checkout }}/docker/bot/telegramBot.py'
+      changed_when: false
+    - name: Test TCP access to both databases from the bot VM
+      ansible.builtin.wait_for:
+        host: '{{ item }}'
+        port: '{{ pg_port }}'
+        timeout: 30
+      loop:
+        - '{{ hostvars[groups["primary"][0]].ansible_host }}'
+        - '{{ hostvars[groups["replica"][0]].ansible_host }}'
+    - name: Install systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/telegram-bot.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Telegram bot (Ansible lab)
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=simple
+          User=tgbot
+          Group=tgbot
+          WorkingDirectory={{ bot_checkout }}/docker/bot
+          EnvironmentFile=/etc/tg-bot.env
+          Environment=PYTHONUNBUFFERED=1
+          ExecStart={{ bot_checkout }}/.venv/bin/python {{ bot_checkout }}/docker/bot/telegramBot.py
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+    - name: Enable and start Telegram bot
+      ansible.builtin.systemd_service:
+        name: telegram-bot.service
+        daemon_reload: true
+        enabled: true
+        state: restarted
+    - name: Confirm service is active after startup
+      ansible.builtin.command: systemctl is-active telegram-bot.service
+      register: bot_state
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: bot_state.stdout | trim == 'active'
+
+- name: Display final replication status
+  hosts: primary
+  become: true
+  become_user: postgres
+  tasks:
+    - name: Query replication status on primary
+      ansible.builtin.command: >-
+        psql -X -p {{ pg_port }} -d {{ pg_database }} -c
+        "SELECT application_name, client_addr, state, sync_state FROM pg_stat_replication"
+      register: repl_status
+      changed_when: false
+    - ansible.builtin.debug:
+        var: repl_status.stdout_lines
+

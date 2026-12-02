@@ -1,0 +1,1 @@
+{{ hostvars[groups['primary'][0]].ansible_host }}:{{ pg_port }}:replication:repl_user:{{ hostvars['localhost'].lab_repl_password | replace('\\', '\\\\') | replace(':', '\\:') }}
